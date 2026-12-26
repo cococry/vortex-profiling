@@ -8,7 +8,17 @@ hl.config({
         blur = { enabled = false },
     },
     animations = { enabled = false },
-    misc = { disable_hyprland_logo = true, disable_splash_rendering = true },
+    misc = {
+        disable_hyprland_logo = true,
+        disable_splash_rendering = true,
+        disable_watchdog_warning = true,
+        disable_xdg_env_checks = true,
+        disable_hyprland_guiutils_check = true,
+        disable_scale_notification = true,
+        enable_anr_dialog = false,
+    },
+    ecosystem = { no_update_news = true, no_donation_nag = true },
+    debug = { suppress_errors = true },
     xwayland = { enabled = false },
 })
 
