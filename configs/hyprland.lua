@@ -14,7 +14,7 @@ hl.config({
 
 hl.window_rule({
     name = "profile-workload",
-    match = { class = "org[.]vortexcomp[.]profile" },
+    match = { class = ".*" },
     float = true,
     center = true,
 })
