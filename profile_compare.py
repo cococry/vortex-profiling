@@ -41,6 +41,8 @@ def arguments(argv=None):
                                      usage='%(prog)s [options] --compositor BINARY [-- COMMAND [ARG ...]]')
     parser.add_argument('--build-dir', type=Path, required=True, help=argparse.SUPPRESS)
     parser.add_argument('--output-info', type=Path, required=True, help=argparse.SUPPRESS)
+    parser.add_argument('--vortex-scheduler', choices=('SCHED_RR', 'SCHED_OTHER'),
+                        default='SCHED_RR', help=argparse.SUPPRESS)
     parser.add_argument('--compositor', metavar='BINARY', action='append', type=executable_command,
                         required=True, help='External compositor executable (repeatable)')
     parser.add_argument('--compositor-arg', metavar='ARG', action=CompositorArgument,
@@ -101,8 +103,8 @@ def sha256(path):
 
 
 @contextmanager
-def realtime_launcher(build):
-    if 'security.capability' in os.listxattr(build / 'vortex-server'):
+def vortex_launcher(build, scheduler):
+    if scheduler == 'SCHED_OTHER' or 'security.capability' in os.listxattr(build / 'vortex-server'):
         yield build / 'vortex'
         return
     with tempfile.TemporaryDirectory(dir=build) as tmp:
@@ -132,7 +134,11 @@ def scheduling(pid):
                 cap_sys_nice=bool(effective & (1 << 23)))
 
 
-def verify_realtime(state):
+def verify_scheduling(state, scheduler):
+    if scheduler == 'SCHED_OTHER':
+        if state['scheduler'] != 'SCHED_OTHER' or state['priority'] != 0:
+            raise RuntimeError('Vortex needs SCHED_OTHER and priority 0')
+        return
     if (state['scheduler'] != 'SCHED_RR' or
             state['priority'] != os.sched_get_priority_min(os.SCHED_RR) or
             not state['cap_sys_nice']):
@@ -348,7 +354,7 @@ def acquire(args, kind, repeat, output, reference):
         background = Background(clock, client_clock, monitor.pid)
         state = scheduling(server)
         if kind == 'vortex':
-            verify_realtime(state)
+            verify_scheduling(state, args.vortex_scheduler)
         print(f"  {kind}: scheduler {state['scheduler']} priority {state['priority']}, "
               f"CAP_SYS_NICE={state['cap_sys_nice']}", flush=True)
         cpu_start = clock.per_process()
@@ -428,12 +434,13 @@ def main(argv=None):
     output.mkdir(parents=True, exist_ok=False)
     print(f'Backend: {backend}  Results: {output}', flush=True)
     try:
-        with realtime_launcher(args.build_dir) as launcher:
+        with vortex_launcher(args.build_dir, args.vortex_scheduler) as launcher:
             args.commands = targets(launcher, backend, args.compositor)
             args.hashes = {kind: sha256(Path(cmd[0])) for kind, cmd in args.commands.items()}
             args.hashes['vortex-server'] = sha256(server)
             args.hashes['vortex-backend'] = sha256(args.module)
             config = dict(build_dir=str(args.build_dir), backend=backend, seconds=args.seconds,
+                          vortex_scheduler=args.vortex_scheduler,
                           repeats=args.repeats, warmup=args.warmup, background_limit=args.background_limit,
                           commands=args.commands, workload=args.workload, binary_sha256=args.hashes)
             (output / 'configuration.json').write_text(json.dumps(config, indent=2) + '\n')

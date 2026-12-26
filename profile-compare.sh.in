@@ -1,4 +1,4 @@
 #!/bin/sh
 set -eu
 
-exec "@PYTHON@" -B "@RUNNER@" --build-dir "@BUILD@" --output-info "@PROBE@" "$@"
+exec "@PYTHON@" -B "@RUNNER@" --build-dir "@BUILD@" --output-info "@PROBE@" --vortex-scheduler "@VORTEX_SCHEDULER@" "$@"
