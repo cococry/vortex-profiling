@@ -1,4 +1,4 @@
-project('vortex-profiling', 'c', version: '1.0.0', meson_version: '>=1.1')
+project('vortex-profiling', 'c', version: '1.0.2', meson_version: '>=1.1')
 
 python = import('python').find_installation('python3')
 probe = executable(
