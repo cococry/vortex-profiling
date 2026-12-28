@@ -9,6 +9,83 @@ from benchmark import Background, background_processes, benchmark_report, noise,
 
 
 class BenchmarkTest(unittest.TestCase):
+    def sample_runs(self):
+        return [(None, dict(compositor=name, repeat=n, wall_seconds=10, cpu_seconds=.123456789,
+                            machine_start={}, machine_end={}, background_percent=1,
+                            background_peak_percent=2, gpu_total_ns=ns, gpu_wall_seconds=10.002,
+                            gpu_engines_ns={'driver/device/gfx': ns}, directory=f'{n:02d}-{name}'))
+                for n in (1, 2) for name, ns in [('vortex', 100020000), ('other', 150030000)]]
+
+    def report(self, runs):
+        with tempfile.TemporaryDirectory() as tmp, patch('builtins.print'):
+            path = Path(tmp)
+            benchmark_report(runs, path)
+            return json.loads((path / 'benchmark.json').read_text()), (path / 'benchmark.md').read_text()
+
+    def test_exact_run_report_and_independent_gpu_window(self):
+        runs = self.sample_runs()
+        runs[0][1]['background_percent'] = 7
+        data, md = self.report(runs)
+        row = data['observations'][1]
+        self.assertAlmostEqual(row['cpu_percent'], 1.23456789)
+        self.assertAlmostEqual(row['gpu_ms_per_second'], 15)
+        self.assertAlmostEqual(row['gpu_change_percent'], 50)
+        self.assertIn('123.456789 | 1.234568', md)
+        self.assertIn('150.030000 | 15.000000', md)
+        self.assertIn('1 flagged | [other]', md)
+        self.assertIn('vortex background CPU 7.0%', md)
+        for _, run in runs:
+            self.assertEqual(md.count(run['directory'] + '/run.json'), 1)
+
+    def test_missing_gpu_or_different_device_keeps_cpu_and_raw_observations(self):
+        runs = self.sample_runs()
+        runs[0][1].update(gpu_total_ns=None, gpu_error='missing counter')
+        data, md = self.report(runs)
+        self.assertIsNone(data['observations'][0]['gpu_ms_per_second'])
+        self.assertIsNone(data['observations'][1]['gpu_change_percent'])
+        self.assertIn('missing counter', md)
+        self.assertIn('n/a', md)
+        self.assertIn('100.020000', md)
+        self.assertEqual(len(data['results']), 2)
+        runs[1][1]['gpu_engines_ns'] = {'driver/other/gfx': 150030000}
+        data, md = self.report(runs)
+        self.assertFalse(data['same_gpu'])
+        self.assertIn('different DRM devices', md)
+        self.assertEqual(data['results'], [])
+        self.assertIsNone(data['observations'][1]['gpu_ms_per_second'])
+
+    def test_pair_by_pass_and_reject_duplicate_or_missing_runs(self):
+        runs = self.sample_runs()
+        runs[2][1]['cpu_seconds'] *= 2
+        runs[3][1]['cpu_seconds'] *= 2
+        data, _ = self.report([runs[i] for i in [0, 3, 2, 1]])
+        self.assertEqual(data['observations'][1]['cpu_change_percent'], 0)
+        for invalid in (runs[:-1], runs + [runs[1]]):
+            with self.assertRaises(RuntimeError):
+                self.report(invalid)
+
+    def test_differing_workload_progress_or_cpu_affinity_blocks_ranking(self):
+        runs = self.sample_runs()
+        for _, run in runs:
+            run.update(workload_processes={1: 'client', 2: 'client'}, workload_process_cpu_ns={1: 1, 2: 1})
+        runs[1][1]['workload_process_cpu_ns'][1] = 0
+        data, md = self.report(runs)
+        self.assertEqual(data['results'], [])
+        self.assertIn('client 1/2', md)
+        runs = self.sample_runs()
+        runs[2][1]['affinity'] = [1]
+        self.assertEqual(self.report(runs)[0]['results'], [])
+
+    def test_clock_cross_check_and_overshoot_flag_whole_pass(self):
+        runs = self.sample_runs()
+        runs[1][1].update(process_cpu_ticks={1: 15}, ticks_per_second=100,
+                          process_cpu_ns={1: 123456789})
+        runs[2][1].update(target_seconds=9)
+        data, _ = self.report(runs)
+        self.assertEqual(data['clean_passes'], [])
+        self.assertIn('/proc ticks', data['flagged_passes']['1'][0])
+        self.assertIn('duration', data['flagged_passes']['2'][0])
+
     def test_unmeasured_workload_and_mismatched_policy(self):
         runs = []
         for repeat in (1, 2):

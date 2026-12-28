@@ -26,5 +26,5 @@ hl.window_rule({
     name = "profile-workload",
     match = { class = ".*" },
     float = true,
-    center = true,
+    move = "0 0",
 })

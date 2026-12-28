@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from profile_compare import check_output_events, workload_statistics
+from profile_compare import check_output_events, compare_outputs, workload_statistics
 from process_gpu import ProcessGPU
 
 
@@ -43,6 +43,54 @@ class GPUTimeTest(unittest.TestCase):
         self.assertEqual(gpu.elapsed()['gpu_total_ns'], 0)
         fd.write_text(self.header + 'a\ndrm-engine-gfx: 10 ns\n')
         self.assertIsNone(gpu.elapsed()['gpu_total_ns'])
+
+    def test_mid_run_client_and_counter_checks(self):
+        fd = self.info / '1'
+        header = self.header + 'a\ndrm-engine-gfx: '
+        fd.write_text(header + '10 ns\n')
+        gpu = ProcessGPU(1)
+        other = self.info / '2'
+        other.write_text(header.replace('12', '13') + '1 ns\n')
+        gpu.poll()
+        other.unlink()
+        self.assertIn('clients changed', gpu.elapsed()['gpu_error'])
+        gpu = ProcessGPU(1)
+        for value in (20, 15):
+            fd.write_text(header + f'{value} ns\n')
+            gpu.poll()
+        self.assertIn('regressed', gpu.elapsed()['gpu_error'])
+        fd.write_text(header + '24 ns\n')
+        self.assertEqual(gpu.elapsed()['gpu_total_ns'], 14)
+
+    def test_timing_boundaries_and_partial_device(self):
+        fd = self.info / '1'
+        fd.write_text(self.header + 'a\ndrm-engine-gfx: 40 ns\n')
+        with patch('process_gpu.time.monotonic_ns', side_effect=[0, 100, 10**9, 10**9 + 200]):
+            result = ProcessGPU(1).elapsed((100, 10**9))
+        self.assertEqual(result['gpu_snapshot_ns'], [100, 200])
+        self.assertEqual(result['gpu_begin_ns'], 50)
+        self.assertEqual(result['gpu_end_ns'], 10**9 + 100)
+        self.assertEqual(result['gpu_wall_seconds'], 1.00000005)
+        self.assertEqual(result['gpu_clients'][0]['start_ns'], {'gfx': 40})
+        with patch('process_gpu.time.monotonic_ns', side_effect=[0, 100, 10**9, 10**9 + 20_000_000]):
+            self.assertIn('sampling', ProcessGPU(1).elapsed((100, 10**9))['gpu_error'])
+        (self.info / '2').write_text(self.header + 'b\n')
+        self.assertIsNone(ProcessGPU(1).elapsed()['gpu_total_ns'])
+
+    def test_bad_units_and_permissions_do_not_fabricate_gpu_time(self):
+        (self.info / '1').write_text(self.header + 'a\ndrm-engine-gfx: 20 ms\n')
+        self.assertIsNone(ProcessGPU(1).elapsed()['gpu_total_ns'])
+        with patch('process_gpu.read_clients', side_effect=PermissionError('restricted')):
+            gpu = ProcessGPU(1)
+        gpu.poll()
+        self.assertEqual(gpu.elapsed(), dict(gpu_total_ns=None, gpu_error='restricted'))
+
+    def test_equal_size_displays_may_be_enumerated_in_either_order(self):
+        a = dict(width=800, height=600, scale=1, refresh_mhz=60000)
+        b = a | dict(refresh_mhz=144000)
+        compare_outputs([a, b], [b, a | dict(refresh_mhz=59951)])
+        with self.assertRaises(RuntimeError):
+            compare_outputs([a, b], [a, a])
 
     def test_shared_descriptors_across_processes(self):
         other = self.root / 'other'

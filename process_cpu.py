@@ -9,7 +9,6 @@ def process_tree(root):
     processes = {}
     for path in Path('/proc').glob('[0-9]*/stat'):
         try:
-
             fields = path.read_text(errors='replace').rsplit(')', 1)[1].split()
         except (FileNotFoundError, ProcessLookupError, PermissionError):
             continue
@@ -17,7 +16,7 @@ def process_tree(root):
         if fields[0] == 'Z':
             continue
         children.setdefault(int(fields[1]), []).append(pid)
-        processes[pid] = (int(fields[19]), int(fields[13]) + int(fields[14]))
+        processes[pid] = (int(fields[19]), int(fields[13]), int(fields[14]))
 
     tree = {}
     pending = [root]
@@ -45,8 +44,9 @@ class ProcessCPU:
 
 
 class SessionCPU:
-    def __init__(self, root, server):
+    def __init__(self, root, server, label='compositor'):
         self.root = root
+        self.label = label
         self.tree = process_tree(root)
         if server not in self.tree:
             raise RuntimeError('Wayland server left the compositor process tree')
@@ -59,8 +59,20 @@ class SessionCPU:
     def per_process(self):
         return {pid: clock.read() for pid, clock in self.clocks.items()}
 
+    def sample(self):
+        begin = time.monotonic_ns()
+        clocks = self.per_process()
+        end = time.monotonic_ns()
+        return clocks, (begin + end) // 2, end - begin
+
+    def ticks(self):
+        result = {}
+        for pid in self.clocks:
+            data = Path(f'/proc/{pid}/stat').read_text(errors='replace')
+            fields = data.rsplit(')', 1)[1].split()
+            result[pid] = int(fields[11]) + int(fields[12])
+        return result
+
     def verify(self):
-
-
         if process_tree(self.root) != self.tree:
-            raise RuntimeError('compositor processes changed during measurement')
+            raise RuntimeError(f'{self.label} processes changed during measurement')

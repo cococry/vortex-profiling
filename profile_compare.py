@@ -16,7 +16,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 
-from benchmark import Background, benchmark_report, noise, pass_order
+from benchmark import Background, benchmark_report, combined_report, noise, pass_order
 from host_display import HostDisplay
 from process_cpu import SessionCPU, process_tree
 from process_gpu import ProcessGPU
@@ -43,6 +43,8 @@ def arguments(argv=None):
     parser.add_argument('--output-info', type=Path, required=True, help=argparse.SUPPRESS)
     parser.add_argument('--vortex-scheduler', choices=('SCHED_RR', 'SCHED_OTHER'),
                         default='SCHED_RR', help=argparse.SUPPRESS)
+    parser.add_argument('--vortex-arg', metavar='ARG', action='append', default=[],
+                        help='One Vortex argument (repeatable), e.g. --vortex-arg=-r --vortex-arg=opengl')
     parser.add_argument('--compositor', metavar='BINARY', action='append', type=executable_command,
                         required=True, help='External compositor executable (repeatable)')
     parser.add_argument('--compositor-arg', metavar='ARG', action=CompositorArgument,
@@ -55,6 +57,23 @@ def arguments(argv=None):
     parser.add_argument('--output', type=Path, help='New results directory')
     parser.add_argument('workload', nargs=argparse.REMAINDER, help='Optional workload command after --')
     args = parser.parse_args(argv)
+    args.backend = args.module = None
+    for i, arg in enumerate(args.vortex_arg):
+        if arg == '--ready-fd':
+            parser.error('--ready-fd is managed by profile-compare.sh')
+        if arg in ('-b', '--backend', '-bp', '--backend-path'):
+            if i + 1 == len(args.vortex_arg) or args.vortex_arg[i + 1].startswith('-'):
+                parser.error(f'{arg} needs a value in the next --vortex-arg')
+            value = args.vortex_arg[i + 1]
+            if arg in ('-b', '--backend'):
+                if value not in ('drm', 'wl', 'x11'):
+                    parser.error(f'unknown Vortex backend: {value}')
+                args.backend = value
+            else:
+                if not value:
+                    parser.error(f'{arg} needs a module path')
+                args.module = Path(value).absolute()
+                args.vortex_arg[i + 1] = str(args.module)
     if not math.isfinite(args.seconds) or args.seconds < 1 or args.repeats < 1:
         parser.error('seconds and repeats must be at least 1')
     if not math.isfinite(args.warmup) or args.warmup < 0:
@@ -72,8 +91,8 @@ def arguments(argv=None):
     return args
 
 
-def targets(launcher, backend, external):
-    commands = {'vortex': [str(launcher), '-b', backend]}
+def targets(launcher, external, vortex_args=()):
+    commands = {'vortex': [str(launcher), *vortex_args]}
     for command in external:
         name = Path(command[0]).name
         label = name
@@ -93,6 +112,15 @@ def backend_hint(env):
     return 'x11' if 'DISPLAY' in env else 'drm'
 
 
+def check_active_vt(tty):
+    try:
+        active = Path('/sys/class/tty/tty0/active').read_text().strip()
+    except (FileNotFoundError, PermissionError):
+        return
+    if active != tty:
+        raise RuntimeError(f'DRM requires {tty} to remain active, found {active}')
+
+
 def backend_module(executable, backend):
     folder, name = {'x11': ('x11', 'x11'), 'wl': ('wayland', 'wl'), 'drm': ('drm', 'drm')}[backend]
     return executable.parent / 'src/backends' / folder / f'lib{name}-backend.so'
@@ -100,6 +128,16 @@ def backend_module(executable, backend):
 
 def sha256(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def comparison_inputs(workload):
+    root = Path(__file__).parent
+    files = [root / name for name in ('profile_compare.py', 'benchmark.py', 'process_cpu.py',
+                                      'process_gpu.py', 'host_display.py')]
+    files.extend(path for path in (root / 'configs').iterdir() if path.is_file())
+    if workload:
+        files.append(Path(workload[0]))
+    return {str(path): sha256(path) for path in files}
 
 
 @contextmanager
@@ -130,6 +168,7 @@ def scheduling(pid):
     names = {os.SCHED_OTHER: 'SCHED_OTHER', os.SCHED_FIFO: 'SCHED_FIFO', os.SCHED_RR: 'SCHED_RR',
              os.SCHED_IDLE: 'SCHED_IDLE', os.SCHED_BATCH: 'SCHED_BATCH'}
     return dict(scheduler=names.get(policy_id, str(policy_id)), priority=priority,
+                nice=os.getpriority(os.PRIO_PROCESS, pid), affinity=sorted(os.sched_getaffinity(pid)),
                 reset_on_fork=bool(policy & os.SCHED_RESET_ON_FORK),
                 cap_sys_nice=bool(effective & (1 << 23)))
 
@@ -201,7 +240,8 @@ def output_signature(outputs):
 
 
 def output_key(output):
-    return output['width'], output['height'], output['scale'], output.get('transform', 0)
+    return (output['width'], output['height'], output['scale'], output.get('transform', 0),
+            output.get('refresh_mhz', 0))
 
 
 def compare_outputs(reference, actual):
@@ -244,15 +284,23 @@ def workload_statistics(path, begin, end):
     events = dict(commit=0, callback=0, presented=0, discarded=0)
     timestamps = []
     for line in path.read_text().splitlines():
-        received, event, stamp = line.split()
-        if begin <= int(received) < end:
+        try:
+            received, event, stamp = line.split()
+            received, stamp = int(received), int(stamp)
+        except ValueError as error:
+            raise RuntimeError(f'invalid workload feedback: {line!r}') from error
+        if begin <= received < end:
+            if event not in events:
+                raise RuntimeError(f'unexpected workload event: {event}')
             events[event] += 1
             if event == 'presented':
-                timestamps.append(int(stamp))
+                timestamps.append(stamp)
     if not events['callback'] or not events['commit']:
         raise RuntimeError('the benchmark client made no frame progress during measurement')
     if not timestamps and not events['discarded']:
         events.update(presented=None, discarded=None)
+    elif any(a > b for a, b in zip(timestamps, timestamps[1:])):
+        raise RuntimeError('presentation timestamps regressed')
     elif len(timestamps) > 1 and timestamps[-1] > timestamps[0]:
         events['presentation_interval_ms'] = (timestamps[-1] - timestamps[0]) / (len(timestamps) - 1) / 1e6
     return events
@@ -265,7 +313,13 @@ def acquire(args, kind, repeat, output, reference):
     (workdir / 'cache').mkdir(parents=True)
     env = os.environ.copy()
     env.setdefault('XCURSOR_THEME', 'Adwaita')
-    backend = backend_hint(env)
+    backend = args.backend
+    if backend != 'wl':
+        env.pop('WAYLAND_DISPLAY', None)
+        env.pop('WAYLAND_SOCKET', None)
+    if backend == 'drm':
+        env.pop('DISPLAY', None)
+    tty = Path(os.ttyname(0)).name if backend == 'drm' else None
     command = args.commands[kind]
     executable = Path(command[0])
     expected = args.hashes[kind]
@@ -277,6 +331,8 @@ def acquire(args, kind, repeat, output, reference):
     host = None
     last_output_probe = 'not queried yet'
     try:
+        if tty:
+            check_active_vt(tty)
         if backend == 'x11':
             host = HostDisplay()
         compositor_env = env
@@ -341,6 +397,8 @@ def acquire(args, kind, repeat, output, reference):
             workload = start(args.workload, directory / 'workload.log', client_env, processes, files)
 
         def check_processes():
+            if tty:
+                check_active_vt(tty)
             if compositor.poll() is not None or monitor.poll() is not None:
                 raise RuntimeError('compositor or output observer exited')
             if workload and workload.poll() is not None:
@@ -349,28 +407,47 @@ def acquire(args, kind, repeat, output, reference):
         time.sleep(args.warmup)
         check_processes()
         clock = SessionCPU(compositor.pid, server)
-        client_clock = SessionCPU(workload.pid, workload.pid) if workload else None
-        gpu = ProcessGPU(clock.clocks)
-        background = Background(clock, client_clock, monitor.pid)
+        client_clock = SessionCPU(workload.pid, workload.pid, 'workload') if workload else None
         state = scheduling(server)
         if kind == 'vortex':
             verify_scheduling(state, args.vortex_scheduler)
         print(f"  {kind}: scheduler {state['scheduler']} priority {state['priority']}, "
               f"CAP_SYS_NICE={state['cap_sys_nice']}", flush=True)
-        cpu_start = clock.per_process()
-        begin = time.monotonic_ns()
+        clients = {}
+        if client_clock:
+            for pid in client_clock.clocks:
+                try:
+                    clients[pid] = Path(f'/proc/{pid}/exe').readlink().name
+                except PermissionError:
+                    clients[pid] = Path(f'/proc/{pid}/comm').read_text(errors='replace').rstrip()
+        background = Background(clock, client_clock, monitor.pid)
+        ticks_start = clock.ticks()
+        client_start = client_clock.per_process() if client_clock else {}
+        gpu = ProcessGPU(clock.clocks)
+        cpu_start, begin, start_span = clock.sample()
         deadline = begin + int(args.seconds * 1e9)
         while time.monotonic_ns() < deadline:
             check_processes()
-            background.poll()
+            if background.poll() and deadline - time.monotonic_ns() > 50_000_000:
+                gpu.poll()
+                if scheduling(server) != state:
+                    raise RuntimeError('server scheduling changed during measurement')
+                clock.verify()
+                if client_clock:
+                    client_clock.verify()
             time.sleep(min(.05, max(0, (deadline - time.monotonic_ns()) / 1e9)))
-        end = time.monotonic_ns()
-        cpu_end = clock.per_process()
+        cpu_end, end, end_span = clock.sample()
+        gpu_result = gpu.elapsed((begin, end))
+        client_end = client_clock.per_process() if client_clock else {}
+        ticks_end = clock.ticks()
+        activity = background.finish()
         cpu_ns = {pid: cpu_end[pid] - start for pid, start in cpu_start.items()}
+        client_ns = {pid: client_end[pid] - start for pid, start in client_start.items()}
+        activity['workload_cpu_seconds'] = sum(client_ns.values()) / 1e9
+        if any(value < 0 for value in (*cpu_ns.values(), *client_ns.values())):
+            raise RuntimeError('process CPU clock regressed')
         if scheduling(server) != state:
             raise RuntimeError('server scheduling changed during measurement')
-        activity = background.finish()
-        gpu_result = gpu.elapsed()
         check_processes()
         clock.verify()
         if client_clock:
@@ -383,6 +460,11 @@ def acquire(args, kind, repeat, output, reference):
         metadata = dict(compositor=kind, repeat=repeat, backend=backend,
                         command=command, workload=args.workload, binary_sha256=expected,
                         outputs=outputs, begin_ns=begin, end_ns=end,
+                        target_seconds=args.seconds, warmup_seconds=args.warmup,
+                        cpu_snapshot_ns=[start_span, end_span],
+                        process_cpu_ticks={pid: ticks_end[pid] - ticks_start[pid] for pid in ticks_start},
+                        ticks_per_second=os.sysconf('SC_CLK_TCK'),
+                        workload_processes=clients, workload_process_cpu_ns=client_ns,
                         wall_seconds=(end - begin) / 1e9, cpu_seconds=sum(cpu_ns.values()) / 1e9,
                         server_cpu_seconds=cpu_ns[server] / 1e9, process_cpu_ns=cpu_ns,
                         wayland_display=display, server_pid=server,
@@ -396,7 +478,7 @@ def acquire(args, kind, repeat, output, reference):
         (directory / 'run.json').write_text(json.dumps(metadata, indent=2) + '\n')
         print(f"  CPU {metadata['cpu_percent']:.2f}% of one core", flush=True)
         return directory, metadata
-    except (RuntimeError, subprocess.SubprocessError) as error:
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
         path = directory / 'compositor.log'
         tail = '\n'.join(path.read_text(errors='replace').splitlines()[-40:]) if path.exists() else '(no compositor log)'
         details = (f'{kind}, backend={backend}: {error}\n'
@@ -418,15 +500,25 @@ def main(argv=None):
         raise RuntimeError('XDG_RUNTIME_DIR is required')
     if os.geteuid() == 0 or os.sched_getscheduler(0) != os.SCHED_OTHER:
         raise RuntimeError('run as a regular user under the normal scheduler')
-    backend = backend_hint(os.environ)
-    if backend == 'drm' and (not os.isatty(0) or not re.fullmatch(r'/dev/tty\d+', os.ttyname(0))):
-        raise RuntimeError('DRM requires an active physical VT')
+    backend = args.backend = args.backend or backend_hint(os.environ)
+    if backend == 'wl' and not os.environ.get('WAYLAND_DISPLAY'):
+        raise RuntimeError('the wl backend requires WAYLAND_DISPLAY')
+    if backend == 'x11' and not os.environ.get('DISPLAY'):
+        raise RuntimeError('the x11 backend requires DISPLAY')
+    if args.module and args.vortex_scheduler == 'SCHED_RR':
+        raise RuntimeError('Vortex drops real-time privileges for custom backends. Use a -Drealtime=false build.')
+    if backend == 'drm':
+        if not os.isatty(0) or not re.fullmatch(r'/dev/tty\d+', os.ttyname(0)):
+            raise RuntimeError('DRM requires an active physical VT')
+        check_active_vt(Path(os.ttyname(0)).name)
     if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) != 0:
         raise RuntimeError('cannot enable child subreaping for workload cleanup')
+    if args.vortex_scheduler == 'SCHED_OTHER' and ctypes.CDLL(None).prctl(38, 1, 0, 0, 0) != 0:
+        raise RuntimeError('cannot disable privilege gains for SCHED_OTHER comparison')
 
     launcher = args.build_dir / 'vortex'
     server = args.build_dir / 'vortex-server'
-    args.module = backend_module(launcher, backend)
+    args.module = args.module or backend_module(launcher, backend)
     for artifact in (launcher, server, args.module, args.output_info):
         if not artifact.is_file():
             raise RuntimeError(f'missing {artifact}, compile the Meson build first')
@@ -435,14 +527,15 @@ def main(argv=None):
     print(f'Backend: {backend}  Results: {output}', flush=True)
     try:
         with vortex_launcher(args.build_dir, args.vortex_scheduler) as launcher:
-            args.commands = targets(launcher, backend, args.compositor)
+            args.commands = targets(launcher, args.compositor, args.vortex_arg)
             args.hashes = {kind: sha256(Path(cmd[0])) for kind, cmd in args.commands.items()}
             args.hashes['vortex-server'] = sha256(server)
             args.hashes['vortex-backend'] = sha256(args.module)
             config = dict(build_dir=str(args.build_dir), backend=backend, seconds=args.seconds,
                           vortex_scheduler=args.vortex_scheduler,
                           repeats=args.repeats, warmup=args.warmup, background_limit=args.background_limit,
-                          commands=args.commands, workload=args.workload, binary_sha256=args.hashes)
+                          commands=args.commands, workload=args.workload, binary_sha256=args.hashes,
+                          input_sha256=comparison_inputs(args.workload), kernel=os.uname().release)
             (output / 'configuration.json').write_text(json.dumps(config, indent=2) + '\n')
             runs, reference = [], None
             for repeat in range(1, args.repeats + 1):
@@ -460,6 +553,8 @@ def main(argv=None):
                     (output / f'flagged-{repeat:02d}.txt').write_text(message + '\n')
                     print(message, flush=True)
             benchmark_report(runs, output, args.background_limit)
+            if args.output is None:
+                combined_report(output, runs, config)
     except BaseException as error:
         (output / 'FAILED.txt').write_text(str(error) + '\n')
         raise
