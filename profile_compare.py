@@ -54,9 +54,13 @@ def arguments(argv=None):
     parser.add_argument('--repeats', type=int, default=4, help='Passes per compositor (default: 4)')
     parser.add_argument('--background-limit', type=float, default=5,
                         help='Flag background activity above this percent of one CPU (default: 5)')
-    parser.add_argument('--output', type=Path, help='New results directory')
+    destination = parser.add_mutually_exclusive_group()
+    destination.add_argument('--name', default='compare', help='Results folder prefix before YYYYMMDD-HHMMSS (default: compare)')
+    destination.add_argument('--output', type=Path, help='New results directory')
     parser.add_argument('workload', nargs=argparse.REMAINDER, help='Optional workload command after --')
     args = parser.parse_args(argv)
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', args.name):
+        parser.error('--name must start with a letter or digit and use only letters, digits, dots, underscores or hyphens')
     args.backend = args.module = None
     for i, arg in enumerate(args.vortex_arg):
         if arg == '--ready-fd':
@@ -522,7 +526,8 @@ def main(argv=None):
     for artifact in (launcher, server, args.module, args.output_info):
         if not artifact.is_file():
             raise RuntimeError(f'missing {artifact}, compile the Meson build first')
-    output = (args.output or args.build_dir / 'results' / time.strftime('compare-%Y%m%d-%H%M%S')).resolve()
+    folder = f"{args.name}-{time.strftime('%Y%m%d-%H%M%S')}"
+    output = (args.output or args.build_dir / 'results' / folder).resolve()
     output.mkdir(parents=True, exist_ok=False)
     print(f'Backend: {backend}  Results: {output}', flush=True)
     try:

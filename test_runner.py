@@ -42,20 +42,22 @@ class RunnerTest(unittest.TestCase):
             results = build / 'results'
             stable = results / 'benchmark.md'
 
-            def invoke(stamp, *extra):
+            def invoke(stamp, *extra, name=None):
+                if name:
+                    extra += ('--name', name)
                 with patch('profile_compare.time.strftime', return_value=stamp):
                     main(command + list(extra))
-                return results / stamp
+                return results / f"{name or 'compare'}-{stamp}"
 
-            first = invoke('compare-20261228-100000')
+            first = invoke('20261228-100000')
             self.assertEqual(stable.read_text().count('/run.json)'), 2)
-            failed = invoke('compare-20261228-100100')
+            failed = invoke('20261228-100100')
             (failed / 'FAILED.txt').touch()
-            damaged = invoke('compare-20261228-100200')
+            damaged = invoke('20261228-100200')
             (damaged / '01-vortex/run.json').write_text('{')
-            invoke('compare-20261228-100300', '--seconds', '20')
+            invoke('20261228-100300', '--seconds', '20')
             self.assertEqual(stable.read_text().count('/run.json)'), 2)
-            latest = invoke('compare-20261228-100400')
+            latest = invoke('20261228-100400')
             combined = stable.read_text()
             self.assertIn('4 measurements from 2 comparisons', combined)
             self.assertIn('2 passes, 0 clean, 2 flagged', combined)
@@ -66,18 +68,25 @@ class RunnerTest(unittest.TestCase):
             main(command + ['--output', str(build / 'custom')])
             self.assertTrue((build / 'custom/benchmark.md').is_file())
             self.assertEqual(stable.read_text(), combined)
-            invoke('compare-20261229-100000')
+            invoke('20261229-100000')
             self.assertEqual(stable.read_text().count('/run.json)'), 2)
 
             module = build / 'custom backend.so'
             module.write_bytes(b'custom module')
-            custom = invoke('compare-20261229-100100', '--vortex-arg=-b', '--vortex-arg=x11',
+            custom = invoke('20261229-100100', '--vortex-arg=-b', '--vortex-arg=x11',
                             '--vortex-arg=-bp', f'--vortex-arg={module}')
             config = json.loads((custom / 'configuration.json').read_text())
             self.assertEqual(config['commands']['vortex'], [str(build / 'vortex'), '-b', 'x11', '-bp', str(module)])
             self.assertNotEqual(config['binary_sha256']['vortex-backend'],
                                 json.loads((first / 'configuration.json').read_text())['binary_sha256']['vortex-backend'])
             self.assertEqual(stable.read_text().count('/run.json)'), 2)
+
+            named = invoke('20261229-100200', name='opengl-renderer')
+            self.assertTrue((results / 'opengl-renderer-20261229-100200/benchmark.md').is_file())
+            self.assertEqual(stable.read_text().count('/run.json)'), 2)
+            invoke('20261229-100300', name='opengl-renderer')
+            self.assertEqual(stable.read_text().count('/run.json)'), 4)
+            self.assertIn(f'{named.name}/benchmark.md', stable.read_text())
 
     def test_inactive_vt_cannot_supply_a_drm_measurement(self):
         with patch.object(Path, 'read_text', return_value='tty3\n'):
